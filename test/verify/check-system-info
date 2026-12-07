@@ -1109,6 +1109,74 @@ class TestSystemInfoTime(packagelib.PackageCase):
         # restarts timesyncd to pick up the new config
         testlib.wait(lambda: get_chronyd_start() > prev_chronyd_start, delay=0.2)
 
+    @testlib.skipImage("chronyd not available", "arch")
+    @testlib.skipImage("TODO: fix for OpenSUSE", "opensuse-tumbleweed")
+    def testTimeServersChronydUmaskCIS(self):
+        """CIS default umask 027 must not break chrony drop-ins (RHEL-253609)"""
+        m = self.machine
+        b = self.browser
+
+        # Run this test with the umask from the CIS benchmark: with 027, Cockpit
+        # created /etc/chrony and /etc/chrony/sources.d as 750 and the drop-in as
+        # 640, so that chronyd (unprivileged chrony user) could neither traverse
+        # nor read it, and silently ignored the NTP servers set in the UI
+        self.sed_file(r"/^UMASK/ s/0../027/", "/etc/login.defs")
+
+        enabled_conf = "/etc/chrony/sources.d/cockpit.sources"
+
+        if m.image.startswith("debian") or m.image.startswith("ubuntu"):
+            # timesyncd is default, install chronyd
+            self.addPackageSet("chronyd")
+            self.enableRepo()
+            m.execute("apt-get update; apt-get install -y chrony")
+            m.execute("systemctl restart systemd-timedated; timedatectl set-ntp off; timedatectl set-ntp on")
+        else:
+            # chronyd is default
+            pass
+
+        self.login_and_go("/system")
+
+        # Wait until everything is ready to go...
+        b.wait_attr("#system_information_systime_button", "data-timedated-initialized", "true")
+
+        b.click("#system_information_systime_button")
+        b.wait_visible("#system_information_change_systime")
+
+        def get_chronyd_start():
+            return int(m.execute("systemctl show -p ExecMainStartTimestampMonotonic --value chronyd").strip())
+
+        prev_chronyd_start = get_chronyd_start()
+
+        # user which chronyd runs as ("chrony" on most images, "_chrony" on Debian/Ubuntu)
+        chrony_user = m.execute("ps -o user= -C chronyd | head -n1").strip()
+
+        # Add two NTP servers; 192.0.2.11 is a static address, so that it shows
+        # up in chronyc without depending on DNS
+        self.set_change_time_dialog_mode("Automatically using additional NTP servers")
+        b.set_input_text("#systime-ntp-servers div:nth-child(1) input", "192.0.2.11")
+        b.click('#systime-ntp-servers div:nth-child(1) button')
+        b.set_input_text("#systime-ntp-servers div:nth-child(2) input", "1.ntp.example.com")
+        b.click("#system_information_change_systime .apply")
+        with b.wait_timeout(60):
+            b.wait_not_present("#system_information_change_systime")
+
+        m.execute(f"grep 192.0.2.11 {enabled_conf}")
+        m.execute(f"grep 1.ntp.example.com {enabled_conf}")
+        # Cockpit must create the drop-in world-readable despite the session umask
+        self.assertEqual(m.execute(f"stat --format '%a' {enabled_conf}").strip(), "644")
+        self.assertEqual(m.execute("stat --format '%a' /etc/chrony /etc/chrony/sources.d").strip(), "755\n755")
+
+        # the actual bug was functional: with 640 root:root, chronyd's user could
+        # not read the drop-in at all
+        self.assertIn("192.0.2.11", m.execute(f"runuser -u {chrony_user} -- cat {enabled_conf}"))
+
+        # restarts chronyd to pick up the new config
+        testlib.wait(lambda: get_chronyd_start() > prev_chronyd_start, delay=0.2)
+
+        # chronyd really (re)loaded the servers from the drop-in
+        testlib.wait(lambda: "192.0.2.11" in m.execute("chronyc sources 2>&1 || true"),
+                     msg="chronyd did not load NTP server 192.0.2.11 from the drop-in", delay=0.2)
+
     def testTimeServersUnsupported(self):
         m = self.machine
         b = self.browser
